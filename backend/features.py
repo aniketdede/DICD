@@ -40,7 +40,7 @@ def _etype(event: dict) -> str:
 
 
 def _timestamp(event: dict):
-    value = _get(event, "timestamp", "ts", "time", "created_at")
+    value = _get(event, "t", "timestamp", "ts", "time", "created_at")
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -94,7 +94,7 @@ def _stats(values: list[float]):
 
 def _safe_category(event: dict) -> str:
     # Do not inspect literal key text. Only use the SDK's safe category field.
-    category = _get(event, "key_category", "category", "keyCategory", default="other")
+    category = _get(event, "key", "key_category", "category", "keyCategory", default="other")
     category = str(category).lower()
     return category if category in {"alnum", "space", "backspace", "modifier", "other"} else "other"
 
@@ -295,8 +295,7 @@ def extract_features(events: list[dict]) -> list[float]:
     click_rate = len(click_times) / duration if duration > 0 else 0.0
     doubleclicks = sum(1 for gap in interclick if gap <= 0.5)
     doubleclick_ratio = doubleclicks / len(click_times) if click_times else 0.0
-
-    scroll_values = [_number(_get(e, "deltaY", "delta_y", "scroll_delta", "y", default=0.0)) for e in scrolls]
+    scroll_values = [_number(_get(e, "scroll_dy", "deltaY", "delta_y", "scroll_delta", "y", default=0.0)) for e in scrolls]
     scroll_times = sorted(t for t in (_timestamp(e) for e in scrolls) if t is not None)
     scroll_duration = (scroll_times[-1] - scroll_times[0]) if len(scroll_times) >= 2 else 0.0
     scroll_speed = sum(abs(v) for v in scroll_values) / scroll_duration if scroll_duration > 0 else 0.0
