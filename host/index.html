@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>SecureNotes — protected by DICD</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 30px; background: #f4f6fb; color: #1a1a2e; }
+  .box { max-width: 700px; margin: 0 auto; }
+  .card { background: #fff; border: 1px solid #dde3f0; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { font-size: 13px; color: #667; margin-bottom: 18px; }
+  label { display: block; font-size: 12px; color: #667; margin: 12px 0 5px; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: 9px 11px; font-size: 14px;
+                    border: 1px solid #cfd8ea; border-radius: 8px; font-family: inherit; }
+  textarea { min-height: 120px; }
+  button { background: #3b5bdb; color: #fff; border: 0; border-radius: 8px;
+           padding: 10px 18px; font-size: 14px; font-weight: 600; cursor: pointer; margin-top: 12px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .num { font-size: 52px; font-weight: 800; line-height: 1; }
+  .band { display: inline-block; padding: 4px 12px; border-radius: 99px;
+          font-size: 12px; font-weight: 700; background: #e6ecff; color: #3b5bdb; margin-left: 10px; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .small { font-size: 12px; color: #667; margin-top: 8px; }
+  code { background: #eef2ff; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+  .warn { background: #fff8e1; border: 1px solid #ffe082; padding: 10px; border-radius: 8px;
+          font-size: 13px; color: #7a5d00; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div class="box">
+
+  <div class="card">
+    <h1>SecureNotes</h1>
+    <div class="sub">A normal notes app. DICD watches it quietly from behind.</div>
+
+    <label>Who is signing in?</label>
+    <input id="userRef" value="user-alice" />
+    <button id="loginBtn">Sign in</button>
+
+    <div id="afterLogin" style="display:none">
+      <label>Your note</label>
+      <textarea id="note" placeholder="Type here. DICD records WHEN you type, never WHAT you type."></textarea>
+      <div class="small" id="sessionInfo"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="num" id="score">—</div>
+      <div class="band" id="band">not signed in</div>
+    </div>
+    <div class="small" id="detail">Sign in to start.</div>
+    <div class="warn" id="sdkWarn" style="display:none">
+      SDK not loaded yet — waiting for <code>host/sdk/dicd-sdk.js</code>.
+      The backend works; the sensor is being built.
+    </div>
+  </div>
+
+</div>
+
+<script>
+  // The page loads Krishna's SDK. Until it exists, the page still works
+  // (login + backend) — it just has no events to send. Never crash the demo.
+  const API = "";
+  let sessionId = null;
+  let sdk = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function setScore(decision) {
+    const color = {
+      CONTINUE: "#2f9e44", MONITOR: "#f08c00", STEP_UP: "#e8590c",
+      RESTRICT: "#e03131", REVOKE: "#a61e1e"
+    }[decision.band] || "#3b5bdb";
+
+    $("score").textContent = Math.round(decision.smooth_risk);
+    $("score").style.color = color;
+    $("band").textContent = decision.band;
+    $("band").style.background = color + "22";
+    $("band").style.color = color;
+
+    const ev = decision.evidence || {};
+    $("detail").innerHTML =
+      "window " + decision.window_id +
+      " &nbsp;·&nbsp; behavior " + (ev.behavioral ?? 0) +
+      " &nbsp;·&nbsp; device " + (ev.device ?? 0) +
+      " &nbsp;·&nbsp; context " + (ev.context ?? 0) +
+      " &nbsp;·&nbsp; session " + (ev.session ?? 0) +
+      (decision.enrollment ? "<br><b>enrollment mode — no enforcement yet</b>" : "") +
+      (ev.notes && ev.notes.length ? "<br><code>" + ev.notes.join("</code> <code>") + "</code>" : "");
+  }
+
+  $("loginBtn").onclick = async () => {
+    const userRef = $("userRef").value.trim() || "user-alice";
+
+    const res = await fetch(API + "/api/v1/session/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_ref: userRef, policy: "balanced" })
+    });
+    const data = await res.json();
+    sessionId = data.session_id;
+
+    $("afterLogin").style.display = "block";
+    $("sessionInfo").innerHTML = "session <code>" + sessionId + "</code> — " + data.message;
+    $("loginBtn").disabled = true;
+    $("band").textContent = "waiting for events";
+    $("note").focus();
+
+    // Start the sensor if Krishna's file exists.
+    if (typeof DICD === "function") {
+      sdk = new DICD({
+        apiBase: API,
+        sessionId: sessionId,
+        batchSize: 20,
+        flushMs: 2500,
+        onDecision: setScore
+      });
+      sdk.start();
+    } else {
+      $("sdkWarn").style.display = "block";
+    }
+  };
+</script>
+
+<!-- Krishna's sensor. Must come last so DICD is defined before use. -->
+<script src="/sdk/dicd-sdk.js"></script>
+</body>
+</html>
