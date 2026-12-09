@@ -1,23 +1,24 @@
 """
 DICD Core API — M1 (Aniket).
 
-STAGE 1 (now): fake logic only. Every endpoint answers, nothing is real.
-Why: Krishna's SDK needs `/events` to exist TODAY. Real logic is wired in at
-hour 3 when M3 and M4 hand over their functions.
+STAGE 2 (now): REAL scoring. The chain is:
+    extract_features (Shreya) -> score_window (Mahadev) -> next_band (Mahadev)
+The old STAGE 1 fake block is gone.
 
 Run:
-    pip install fastapi uvicorn
+    cd backend
     uvicorn main:app --reload --port 8000
 
 Check:
     http://localhost:8000/api/v1/health
-    http://localhost:8000/docs      <- free Swagger UI, use it at the demo
+    http://localhost:8000/docs      <- Swagger UI for demo
 """
 from __future__ import annotations
 
 import random
 import string
 import time
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -26,15 +27,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-# ---------------------------------------------------------------- #
-# TODO hour 3: replace these fakes with the real modules
-# from features import extract_features      # Shreya (M3)
-# from risk import compute_behavior_score    # Mahadev (M4)
-# from policy import next_band               # Mahadev (M4)
-# from store import (init_db, create_session, save_window, save_decision)
-# ---------------------------------------------------------------- #
+# --- real modules (M3 + M4) ------------------------------------ #
+from features import extract_features                    # Shreya (M3)
+from risk import (                                       # Mahadev (M4)
+    build_profile,
+    score_window,
+    MIN_ENROLLMENT_WINDOWS,
+)
+from policy import initialize_policy_state, next_band    # Mahadev (M4)
+from risk import WEIGHTS  # noqa: F401  (kept for debugging / /docs readability)
 
-app = FastAPI(title="DICD Core API", version="0.1.0")
+app = FastAPI(title="DICD Core API", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,9 +46,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# in-memory for stage 1 — store.py replaces this
+# in-memory state (store.py replaces this later)
 SESSIONS: dict[str, dict] = {}
 WINDOWS: dict[str, list] = {}
+EVENTS: dict[str, list] = {}
+RISK_STATE: dict[str, dict] = {}
+
+SLIDING_WINDOW_MS = 30_000
+MAX_EVENTS = 800
 
 
 # ---------------------------------------------------------------- #
@@ -91,7 +99,7 @@ class Decision(BaseModel):
     band: str
     evidence: Evidence
     policy: str = "balanced"
-    policy_version: str = "v1"
+    policy_version: str = "v1.2"
     confidence: float = 1.0
     enrollment: bool = False
 
@@ -114,12 +122,36 @@ def require_session(sid: str) -> dict:
     return s
 
 
+def trim_events(buf: list) -> list:
+    """Keep the trailing 30 s window (by event 't') and hard-cap the size."""
+    cutoff = time.time() * 1000 - SLIDING_WINDOW_MS
+
+    def keep(e):
+        try:
+            return float(e.get("t", 0) or 0) >= cutoff
+        except (TypeError, ValueError):
+            return True  # unparseable timestamp: keep, never drop data
+
+    buf = [e for e in buf if keep(e)]
+    if len(buf) > MAX_EVENTS:
+        buf = buf[-MAX_EVENTS:]
+    return buf
+
+
+def count_type(buf: list, prefix: str) -> int:
+    return sum(1 for e in buf if str(e.get("type", "")).startswith(prefix))
+
+
+def count_exact(buf: list, wanted: str) -> int:
+    return sum(1 for e in buf if str(e.get("type", "")) == wanted)
+
+
 # ---------------------------------------------------------------- #
 # meta
 # ---------------------------------------------------------------- #
 @app.get("/api/v1/health")
 def health() -> dict:
-    return {"status": "ok", "version": "0.1.0", "sessions": len(SESSIONS)}
+    return {"status": "ok", "version": "0.2.0", "sessions": len(SESSIONS)}
 
 
 # ---------------------------------------------------------------- #
@@ -136,10 +168,16 @@ def session_start(req: SessionStart, request: Request) -> SessionStartOut:
         "enrolled_ip": req.ip_hint,
         "start_ts": time.time(),
         "windows": 0,
+        "enroll_windows": [],       # feature vectors of first windows -> profile
+        "profile": build_profile([]),  # n=0, not frozen yet
         "band": "CONTINUE",
         "failed_stepups": 0,
+        "policy_state": initialize_policy_state(),
+        "pending_stepup": None,
     }
     WINDOWS[sid] = []
+    EVENTS[sid] = []
+    RISK_STATE[sid] = {}
     return SessionStartOut(
         session_id=sid,
         enrollment=True,
@@ -150,11 +188,12 @@ def session_start(req: SessionStart, request: Request) -> SessionStartOut:
 
 
 # ---------------------------------------------------------------- #
-# 2. events — THE hot path
+# 2. events — THE hot path (REAL scoring)
 # ---------------------------------------------------------------- #
 @app.post("/api/v1/events", response_model=Decision)
 def events(batch: EventBatch, request: Request) -> Decision:
     s = require_session(batch.session_id)
+    sid = batch.session_id
 
     # --- validation (CONTRACTS §1, §2.1) ---
     if len(batch.events) > 500:
@@ -167,35 +206,97 @@ def events(batch: EventBatch, request: Request) -> Decision:
             raise HTTPException(400, "key must be a coarse category")
 
     # --- observed device, from the REQUEST (not the body) ---
-    _fp = request.headers.get("x-dicd-device-fp")
-    _ua = request.headers.get("user-agent")
-    _ip = request.headers.get("x-forwarded-for") or (
+    observed_fp = request.headers.get("x-dicd-device-fp")
+    observed_ip = request.headers.get("x-forwarded-for") or (
         request.client.host if request.client else None)
 
-    s["windows"] += 1
-    n = s["windows"]
-    enrollment = n < 3
+    # first fingerprint ever seen for this session becomes the enrolled one
+    if s["enrolled_fp"] is None and observed_fp:
+        s["enrolled_fp"] = observed_fp
+    if s["enrolled_ip"] is None and observed_ip:
+        s["enrolled_ip"] = observed_ip
 
-    # --- STAGE 1 FAKE SCORING -------------------------------------
-    # hour 3: replace with extract_features -> compute_behavior_score -> next_band
-    dummy_behavior = min(0.05 * n, 0.9) if not enrollment else 0.0
+    # --- accumulate a 30 s sliding window ---
+    buf = trim_events(EVENTS.get(sid, []) + list(batch.events))
+    EVENTS[sid] = buf
+
+    # --- feature vector (Shreya) ---
+    try:
+        vec = extract_features(buf) if buf else [0.0] * 58
+    except Exception:
+        vec = [0.0] * 58
+        src_notes = ["fail_open"]
+    else:
+        src_notes = list(getattr(extract_features, "last_sparse_notes", []))
+
+    # --- enrollment: freeze a baseline from the first windows ---
+    n = s["windows"] = s["windows"] + 1
+    enrollment = s["profile"].get("n", 0) < MIN_ENROLLMENT_WINDOWS
+    if enrollment:
+        s["enroll_windows"].append(vec)
+        s["profile"] = build_profile(s["enroll_windows"])
+        enrollment = s["profile"].get("n", 0) < MIN_ENROLLMENT_WINDOWS
+
+    # --- device / context / session evidence (observed, not body) ---
+    fp_changed = bool(
+        s["enrolled_fp"] and observed_fp and observed_fp != s["enrolled_fp"]
+    )
+    ip_changed = bool(
+        s["enrolled_ip"] and observed_ip and observed_ip != s["enrolled_ip"]
+    )
+    blur_count = count_exact(buf, "blur")
+    paste_count = count_exact(buf, "paste")
+    keystrokes = count_type(buf, "key_down")
+    hour_now = datetime.now().hour
+
+    # --- risk fusion + EMA (Mahadev) ---
+    sw = score_window(
+        vec,
+        s["profile"],
+        RISK_STATE[sid],
+        fingerprint_changed=fp_changed,
+        browser_family_changed=False,   # UA family check: backlog
+        ip_changed=ip_changed,
+        hour=hour_now,
+        blur_count=blur_count,
+        paste_count=paste_count,
+        keystroke_count=keystrokes,
+        failed_stepups=s["failed_stepups"],
+    )
+
+    # --- policy band (Mahadev) — step-up results applied via state ---
+    stepup_result = s.pop("pending_stepup", None)
+    band = next_band(sw["smooth_risk"], s["policy_state"],
+                     stepup_result=stepup_result)
+    if enrollment:
+        band = "CONTINUE"   # contract: no enforcement during enrollment
+    s["band"] = band
+
+    notes = list(dict.fromkeys(src_notes + sw.get("notes", [])
+                               + s["policy_state"].get("notes", [])))
+
     decision = Decision(
-        session_id=batch.session_id,
+        session_id=sid,
         window_id=n,
-        raw_risk=round(dummy_behavior * 100, 2),
-        smooth_risk=round(dummy_behavior * 100, 2),
-        band="CONTINUE" if dummy_behavior < 0.5 else "MONITOR",
+        raw_risk=sw["raw_risk"],
+        smooth_risk=sw["smooth_risk"],
+        band=band,
         evidence=Evidence(
-            behavioral=round(dummy_behavior, 3),
-            notes=["enrollment_mode"] if enrollment else ["fake_stage1"],
+            behavioral=sw["behavioral"],
+            device=sw["device"],
+            context=sw["context"],
+            session=sw["session"],
+            notes=notes[:12],
         ),
         policy=s.get("policy", "balanced"),
-        enrollment=enrollment,
+        confidence=sw.get("confidence", 1.0),
+        enrollment=enrollment or bool(sw.get("enrollment")),
     )
-    WINDOWS[batch.session_id].append(
+    WINDOWS[sid].append(
         {"window_id": n, "ts": time.time(), "score": decision.smooth_risk,
          "band": decision.band})
-    s["band"] = decision.band
+    if len(WINDOWS[sid]) > 500:
+        WINDOWS[sid] = WINDOWS[sid][-500:]
     return decision
 
 
@@ -204,8 +305,14 @@ def events(batch: EventBatch, request: Request) -> Decision:
 # ---------------------------------------------------------------- #
 @app.post("/api/v1/session/end")
 def session_end(session_id: str) -> dict:
-    SESSIONS.pop(session_id, None)
+    session_end_state(session_id)
     return {"session_id": session_id, "closed": True}
+
+
+def session_end_state(sid: str) -> None:
+    SESSIONS.pop(sid, None)
+    EVENTS.pop(sid, None)
+    RISK_STATE.pop(sid, None)
 
 
 # ---------------------------------------------------------------- #
@@ -216,11 +323,15 @@ def stepup(sid: str, body: StepUpResult) -> dict:
     s = require_session(sid)
     if body.passed:
         s["failed_stepups"] = 0
-        s["band"] = "CONTINUE"
     else:
         s["failed_stepups"] += 1
-        s["band"] = "REVOKE"
-    return {"session_id": sid, "band": s["band"]}
+    # apply immediately, even between event batches
+    s["pending_stepup"] = bool(body.passed)
+    band = next_band(0.0 if body.passed else 100.0,
+                     s["policy_state"],
+                     stepup_result=bool(body.passed))
+    s["band"] = band
+    return {"session_id": sid, "band": band, "failed_stepups": s["failed_stepups"]}
 
 
 # ---------------------------------------------------------------- #
@@ -228,7 +339,7 @@ def stepup(sid: str, body: StepUpResult) -> dict:
 # ---------------------------------------------------------------- #
 @app.get("/api/v1/session/{sid}/score")
 def score(sid: str) -> dict:
-    s = require_session(sid)
+    require_session(sid)
     hist = WINDOWS.get(sid, [])
     if not hist:
         raise HTTPException(404, "no window scored yet")
